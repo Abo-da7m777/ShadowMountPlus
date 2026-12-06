@@ -798,16 +798,16 @@ static bool resolve_game_base_fakelib(const char *game_path,
                                       fakelib_source_kind_t kind,
                                       bool backport_source,
                                       char base_path[MAX_PATH]) {
-  base_path[0] = ' ';
+  base_path[0] = '\0';
   if (kind != FAKELIB_SOURCE_COMPOSABLE || !backport_source || !game_path ||
-      game_path[0] == ' ')
+      game_path[0] == '\0')
     return false;
   struct stat st;
   int written = snprintf(base_path, MAX_PATH, "%s/fakelib", game_path);
   if (written > 0 && (size_t)written < MAX_PATH &&
       stat(base_path, &st) == 0 && S_ISDIR(st.st_mode))
     return true;
-  base_path[0] = ' ';
+  base_path[0] = '\0';
   return false;
 }
 
