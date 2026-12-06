@@ -291,6 +291,8 @@ ShadowMountPlus can apply matching backport files to a game without requiring yo
 
 You can also use a `backports/` directory under a configured scan root. Backport folder names may begin with the complete title ID followed by a descriptive suffix (for example `PPSA12345 Game Name`). The backport folder is not registered as a separate game. The web installer recognizes backport folders containing `fakelib` and places them under `/data/homebrew/backports/`.
 
+When both the backport and the game folder have a `fakelib` directory, they are merged: the game's files (for example its own `libSceAmpr.sprx`) are used as the base and the backport's files are placed on top, so the backport wins when both contain a file with the same name. A `fakelib2` directory is still used on its own, without merging.
+
 For compatible titles, fakelib can be controlled globally or per game. In the web interface, select **Default**, **Full**, **Emulators only**, or **Disabled** from the game's fakelib settings. Global fakelib defaults to `/data/shadowmount/fakelib`; the emulator library directory defaults to `/data/shadowmount/emus`.
 
 Optional AMPR auto-update is controlled by `[emulators] auto_update_ampr` and is **off by default**. You may enable it when you want automatic update checks rather than managing the library manually.

@@ -19,7 +19,7 @@
 #include <sys/time.h>
 #include <time.h>
 
-#define FAKELIB_CACHE_VERSION 4u
+#define FAKELIB_CACHE_VERSION 5u
 #define FAKELIB_CACHE_MAX_AGE_SECONDS (7u * 24u * 60u * 60u)
 #define FAKELIB_CACHE_MAGIC 0x534D4643u
 #define SANDBOX_USB_ROOT_COUNT 8u
@@ -30,10 +30,12 @@
 #define FAKELIB_CACHE_PACKAGE (1u << 3)
 #define FAKELIB_CACHE_EXCLUSIVE (1u << 4)
 #define FAKELIB_CACHE_FILTERED (1u << 5)
+// The game's own fakelib is merged under a standalone backport's fakelib.
+#define FAKELIB_CACHE_HAS_BASE (1u << 6)
 #define FAKELIB_CACHE_FLAG_MASK                                               \
   (FAKELIB_CACHE_HAS_GLOBAL | FAKELIB_CACHE_GLOBAL_PRIORITY | \
    FAKELIB_CACHE_EMULATORS_ONLY | FAKELIB_CACHE_PACKAGE | \
-   FAKELIB_CACHE_EXCLUSIVE | FAKELIB_CACHE_FILTERED)
+   FAKELIB_CACHE_EXCLUSIVE | FAKELIB_CACHE_FILTERED | FAKELIB_CACHE_HAS_BASE)
 
 typedef struct {
   // An empty source records a created parent directory without a mount.
@@ -80,9 +82,11 @@ typedef struct {
   fakelib_cache_signature_t game_signature;
   fakelib_cache_signature_t global_signature;
   fakelib_cache_signature_t emulator_files_signature;
+  fakelib_cache_signature_t base_signature;
   char game_path[MAX_PATH];
   char global_path[MAX_PATH];
   char emulators_path[MAX_PATH];
+  char base_path[MAX_PATH];
 } fakelib_cache_manifest_t;
 
 typedef struct {
@@ -91,9 +95,11 @@ typedef struct {
   fakelib_cache_signature_t game_signature;
   fakelib_cache_signature_t global_signature;
   fakelib_cache_signature_t emulator_files_signature;
+  fakelib_cache_signature_t base_signature;
   char game_path[MAX_PATH];
   char global_path[MAX_PATH];
   char emulators_path[MAX_PATH];
+  char base_path[MAX_PATH];
 } fakelib_cache_context_t;
 
 typedef enum {
@@ -785,6 +791,26 @@ static fakelib_source_kind_t resolve_game_fakelib_source_for_path(
   return FAKELIB_SOURCE_NONE;
 }
 
+// A standalone backport's plain fakelib used to replace the game's own one, so
+// files only the game ships (typically libSceAmpr.sprx) were silently dropped
+// (issue #248). Return the game's fakelib so the cache can merge it underneath.
+static bool resolve_game_base_fakelib(const char *game_path,
+                                      fakelib_source_kind_t kind,
+                                      bool backport_source,
+                                      char base_path[MAX_PATH]) {
+  base_path[0] = ' ';
+  if (kind != FAKELIB_SOURCE_COMPOSABLE || !backport_source || !game_path ||
+      game_path[0] == ' ')
+    return false;
+  struct stat st;
+  int written = snprintf(base_path, MAX_PATH, "%s/fakelib", game_path);
+  if (written > 0 && (size_t)written < MAX_PATH &&
+      stat(base_path, &st) == 0 && S_ISDIR(st.st_mode))
+    return true;
+  base_path[0] = ' ';
+  return false;
+}
+
 static bool path_overlaps_fakelib_cache(const char *path) {
   return path_matches_root_or_child(path, FAKELIB_CACHE_PATH) ||
          path_matches_root_or_child(FAKELIB_CACHE_PATH, path);
@@ -1215,7 +1241,8 @@ static bool read_cache_manifest(const char *cache_root,
        memchr(manifest->game_path, '\0', sizeof(manifest->game_path)) &&
        memchr(manifest->global_path, '\0', sizeof(manifest->global_path)) &&
        memchr(manifest->emulators_path, '\0',
-               sizeof(manifest->emulators_path));
+               sizeof(manifest->emulators_path)) &&
+       memchr(manifest->base_path, '\0', sizeof(manifest->base_path));
   if (ok) {
     bool has_global = manifest->flags & FAKELIB_CACHE_HAS_GLOBAL;
     ok = (manifest->flags & ~FAKELIB_CACHE_FLAG_MASK) == 0 &&
@@ -1223,8 +1250,11 @@ static bool read_cache_manifest(const char *cache_root,
          manifest->game_path[0] == '/' &&
          (has_global ? manifest->global_path[0] == '/'
                      : manifest->global_path[0] == '\0') &&
+         ((manifest->flags & FAKELIB_CACHE_HAS_BASE)
+              ? manifest->base_path[0] == '/'
+              : manifest->base_path[0] == '\0') &&
          (has_global || manifest->emulator_file_count > 0 ||
-          (manifest->flags & FAKELIB_CACHE_FILTERED));
+          (manifest->flags & (FAKELIB_CACHE_FILTERED | FAKELIB_CACHE_HAS_BASE)));
   }
   if (ok && last_used_out)
     *last_used_out = manifest_st.st_mtime;
@@ -1274,7 +1304,8 @@ static bool cache_manifest_matches_context(
   return manifest->flags == context->flags &&
          strcmp(manifest->game_path, context->game_path) == 0 &&
          strcmp(manifest->global_path, context->global_path) == 0 &&
-         strcmp(manifest->emulators_path, context->emulators_path) == 0;
+         strcmp(manifest->emulators_path, context->emulators_path) == 0 &&
+         strcmp(manifest->base_path, context->base_path) == 0;
 }
 
 static bool cache_manifest_is_current(
@@ -1287,7 +1318,9 @@ static bool cache_manifest_is_current(
          cache_signatures_equal(&manifest->global_signature,
                                 &context->global_signature) &&
          cache_signatures_equal(&manifest->emulator_files_signature,
-                                &context->emulator_files_signature);
+                                &context->emulator_files_signature) &&
+         cache_signatures_equal(&manifest->base_signature,
+                                &context->base_signature);
 }
 
 static bool copy_emulator_files_to_cache(const char *emulators_path,
@@ -1471,12 +1504,18 @@ void sm_fakelib_cleanup_caches(void) {
 }
 
 static bool init_cache_context(const char *title_id, const char *game_path,
+                               const char *base_path,
                                bool allow_emulator_updates,
                                bool exclusive,
                                fakelib_cache_context_t *context,
                                const runtime_config_t *cfg) {
   memset(context, 0, sizeof(*context));
   (void)strlcpy(context->game_path, game_path, sizeof(context->game_path));
+  if (!exclusive && base_path && base_path[0] != '\0' &&
+      strcmp(base_path, game_path) != 0) {
+    (void)strlcpy(context->base_path, base_path, sizeof(context->base_path));
+    context->flags |= FAKELIB_CACHE_HAS_BASE;
+  }
 
   if (!allow_emulator_updates)
     context->flags |= FAKELIB_CACHE_PACKAGE;
@@ -1518,6 +1557,11 @@ static bool compute_cache_context_signatures(
                                 &context->global_signature)) {
     return false;
   }
+  if ((context->flags & FAKELIB_CACHE_HAS_BASE) &&
+      !compute_fakelib_signature(context->base_path, context->flags,
+                                &context->base_signature)) {
+    return false;
+  }
   if (context->emulators_path[0] != '\0' &&
       !compute_emulator_files_signature(
           context->emulators_path, context->game_path,
@@ -1534,7 +1578,7 @@ static bool compute_cache_context_signatures(
 
 static bool cache_context_requires_cache(
     const fakelib_cache_context_t *context) {
-  return (context->flags & FAKELIB_CACHE_HAS_GLOBAL) ||
+  return (context->flags & (FAKELIB_CACHE_HAS_GLOBAL | FAKELIB_CACHE_HAS_BASE)) ||
          context->emulator_file_count > 0 ||
          (context->flags & FAKELIB_CACHE_FILTERED);
 }
@@ -1653,14 +1697,18 @@ static bool rebuild_fakelib_cache(
                          temp_root);
   bool has_global = context->flags & FAKELIB_CACHE_HAS_GLOBAL;
   bool global_priority = context->flags & FAKELIB_CACHE_GLOBAL_PRIORITY;
-  const char *base_path = has_global && !global_priority
-                              ? context->global_path
-                              : context->game_path;
-  bool built = written > 0 && (size_t)written < sizeof(temp_fakelib) &&
-               copy_fakelib_source(base_path, temp_fakelib, context->flags);
-  if (built && has_global && !global_priority) {
-    built = copy_fakelib_source(context->game_path, temp_fakelib, context->flags);
-  }
+  // Lowest priority first; later layers overwrite files of the same name:
+  // [global (game priority)] -> game's own fakelib -> selected source.
+  const char *layers[3];
+  size_t layer_count = 0;
+  if (has_global && !global_priority)
+    layers[layer_count++] = context->global_path;
+  if (context->flags & FAKELIB_CACHE_HAS_BASE)
+    layers[layer_count++] = context->base_path;
+  layers[layer_count++] = context->game_path;
+  bool built = written > 0 && (size_t)written < sizeof(temp_fakelib);
+  for (size_t i = 0; built && i < layer_count; ++i)
+    built = copy_fakelib_source(layers[i], temp_fakelib, context->flags);
   size_t copied_emulator_files = 0;
   if (built && context->emulator_file_count > 0) {
     built = copy_emulator_files_to_cache(context->emulators_path,
@@ -1685,7 +1733,9 @@ static bool rebuild_fakelib_cache(
             cache_signatures_equal(&context->global_signature,
                                    &current.global_signature) &&
             cache_signatures_equal(&context->emulator_files_signature,
-                                   &current.emulator_files_signature);
+                                   &current.emulator_files_signature) &&
+            cache_signatures_equal(&context->base_signature,
+                                   &current.base_signature);
   }
 
   fakelib_cache_manifest_t manifest;
@@ -1698,6 +1748,9 @@ static bool rebuild_fakelib_cache(
     manifest.game_signature = context->game_signature;
     manifest.global_signature = context->global_signature;
     manifest.emulator_files_signature = context->emulator_files_signature;
+    manifest.base_signature = context->base_signature;
+    (void)strlcpy(manifest.base_path, context->base_path,
+                  sizeof(manifest.base_path));
     (void)strlcpy(manifest.game_path, context->game_path,
                   sizeof(manifest.game_path));
     (void)strlcpy(manifest.global_path, context->global_path,
@@ -1724,9 +1777,10 @@ static bool rebuild_fakelib_cache(
     return false;
   }
 
-  log_debug("  [FAKELIB] cache updated for %s: game=%s global=%s "
+  log_debug("  [FAKELIB] cache updated for %s: game=%s base=%s global=%s "
             "emulator_files=%u",
             title_id, context->game_path,
+            context->base_path[0] ? context->base_path : "none",
             has_global ? context->global_path : "none",
             (unsigned)context->emulator_file_count);
   return true;
@@ -1743,8 +1797,13 @@ static void prepare_title_cache(const char *title_id, const char *game_path,
     return;
 
   char game_source_path[MAX_PATH];
+  char base_source_path[MAX_PATH];
+  bool backport_source = false;
   fakelib_source_kind_t source_kind = resolve_game_fakelib_source_for_path(
-      title_id, game_path, include_backport, game_source_path, NULL);
+      title_id, game_path, include_backport, game_source_path,
+      &backport_source);
+  (void)resolve_game_base_fakelib(game_path, source_kind, backport_source,
+                                  base_source_path);
   bool exclusive = source_kind == FAKELIB_SOURCE_FAKELIB2;
   if (source_kind == FAKELIB_SOURCE_NONE &&
       !resolve_global_fakelib_source(title_id, game_source_path, cfg)) {
@@ -1766,8 +1825,8 @@ static void prepare_title_cache(const char *title_id, const char *game_path,
       return;
   }
   fakelib_cache_context_t context;
-  if (!init_cache_context(title_id, game_source_path, allow_emulator_updates,
-                          exclusive, &context, cfg))
+  if (!init_cache_context(title_id, game_source_path, base_source_path,
+                          allow_emulator_updates, exclusive, &context, cfg))
     return;
   if (!compute_cache_context_signatures(&context)) {
     log_debug("  [FAKELIB] cache fingerprint failed for %s", title_id);
@@ -1818,7 +1877,8 @@ void sm_fakelib_prepare_title_cache(const char *title_id,
 }
 
 static bool resolve_cached_fakelib_locked(
-    const char *title_id, const char *game_path, bool allow_emulator_updates,
+    const char *title_id, const char *game_path, const char *base_path,
+    bool allow_emulator_updates,
     char cache_path[MAX_PATH],
     size_t *emulator_file_count_out, bool *includes_global_out,
     bool exclusive, bool *required_out, const runtime_config_t *cfg) {
@@ -1829,8 +1889,8 @@ static bool resolve_cached_fakelib_locked(
     return false;
 
   fakelib_cache_context_t context;
-  if (!init_cache_context(title_id, game_path, allow_emulator_updates,
-                          exclusive, &context, cfg))
+  if (!init_cache_context(title_id, game_path, base_path,
+                          allow_emulator_updates, exclusive, &context, cfg))
     return false;
   *required_out = (context.flags & FAKELIB_CACHE_FILTERED) != 0;
 
@@ -1863,6 +1923,7 @@ static bool resolve_cached_fakelib_locked(
 
 static bool resolve_cached_fakelib(const char *title_id,
                                     const char *game_path,
+                                    const char *base_path,
                                     bool allow_emulator_updates,
                                     char cache_path[MAX_PATH],
                                     size_t *emulator_file_count_out,
@@ -1871,7 +1932,7 @@ static bool resolve_cached_fakelib(const char *title_id,
                                     const runtime_config_t *cfg) {
   pthread_mutex_lock(&g_fakelib_cache_mutex);
   bool resolved = resolve_cached_fakelib_locked(
-      title_id, game_path, allow_emulator_updates, cache_path,
+      title_id, game_path, base_path, allow_emulator_updates, cache_path,
       emulator_file_count_out,
       includes_global_out, exclusive, required_out, cfg);
   pthread_mutex_unlock(&g_fakelib_cache_mutex);
@@ -2132,8 +2193,9 @@ static bool mount_fakelib_for_game_locked(pid_t pid, const char *title_id,
     if (sandbox_resolved && sandbox_app0_path[0] != '\0' &&
         strcmp(g_fakelib_mount.sandbox_app0_path, sandbox_app0_path) == 0 &&
         strcmp(g_fakelib_mount.mount_path, mount_path) == 0) {
-      if (pid > 0)
-        g_fakelib_mount.pid = pid;
+      // pid 0 is sandbox-ready for a new launch: detach the layers from any
+      // previous PID so its late exit cannot unmount them under the new game.
+      g_fakelib_mount.pid = pid;
       bool notify = pid > 0 && notify_user && g_fakelib_mount.notify_pending;
       if (pid > 0)
         g_fakelib_mount.notify_pending = false;
@@ -2170,6 +2232,9 @@ static bool mount_fakelib_for_game_locked(pid_t pid, const char *title_id,
                             title_id, game_path, true, game_source_path,
                             &backport_source)
                       : FAKELIB_SOURCE_NONE;
+  char base_source_path[MAX_PATH];
+  bool has_base = resolve_game_base_fakelib(game_path, source_kind,
+                                            backport_source, base_source_path);
   bool has_game = source_kind != FAKELIB_SOURCE_NONE;
   bool allows_composition = source_kind != FAKELIB_SOURCE_FAKELIB2;
   bool has_global = fakelib_enabled && allows_composition &&
@@ -2190,7 +2255,7 @@ static bool mount_fakelib_for_game_locked(pid_t pid, const char *title_id,
   if (has_source) {
     bool required = false;
     cache_resolved = resolve_cached_fakelib(
-        title_id, original_source_path,
+        title_id, original_source_path, has_game ? base_source_path : NULL,
         managed_title, cache_path,
         &emulator_file_count, &cache_includes_global, !allows_composition, &required, &cfg);
     if (cache_resolved) {
@@ -2203,6 +2268,11 @@ static bool mount_fakelib_for_game_locked(pid_t pid, const char *title_id,
       errno = EIO;
       return false;
     }
+  }
+  if (has_base && !cache_resolved) {
+    log_debug("  [FAKELIB] merged cache unavailable for %s; the game's own "
+              "fakelib (%s) is not used, only the backport's",
+              title_id, base_source_path);
   }
   if (needs_combined_cache &&
       (!cache_resolved || !cache_includes_global)) {

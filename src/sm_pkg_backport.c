@@ -20,7 +20,7 @@
 #define NSFS_REDIRECT_PLAIN 2u
 #define NSFS_SCOPE_UNCONDITIONAL 0u
 #define NSFS_BUDGET_BIGAPP 0
-#define PKG_BACKPORT_MAX_SESSIONS 2u
+#define PKG_BACKPORT_MAX_SESSIONS 4u
 #define PKG_BACKPORT_MAX_REDIRECTS 256u
 #define PKG_BACKPORT_MAX_DIRECTORY_DEPTH 64u
 
@@ -143,17 +143,50 @@ static bool reserve_destination_storage(pkg_backport_session_t *session,
   return true;
 }
 
+static bool namespace_id_equal(const pkg_backport_namespace_id_t *left,
+                               const pkg_backport_namespace_id_t *right) {
+  return left->device == right->device &&
+         memcmp(&left->fsid, &right->fsid, sizeof(left->fsid)) == 0;
+}
+
+static bool namespace_is_known(const pkg_backport_namespace_id_t *id,
+                               const pkg_backport_namespace_id_t *known,
+                               size_t known_count) {
+  for (size_t i = 0; i < known_count; ++i)
+    if (namespace_id_equal(id, &known[i]))
+      return true;
+  return false;
+}
+
+// Namespaces already tracked by a session of this title (taken under lock).
+static size_t snapshot_known_namespaces(
+    const char *title_id,
+    pkg_backport_namespace_id_t known[PKG_BACKPORT_MAX_SESSIONS]) {
+  size_t count = 0;
+  pthread_mutex_lock(&g_pkg_backport_mutex);
+  for (size_t i = 0; i < PKG_BACKPORT_MAX_SESSIONS; ++i) {
+    const pkg_backport_session_t *session = &g_pkg_backport_sessions[i];
+    if (session->installed && strcmp(session->title_id, title_id) == 0)
+      known[count++] = session->namespace_id;
+  }
+  pthread_mutex_unlock(&g_pkg_backport_mutex);
+  return count;
+}
+
 static bool resolve_pkg_app0_path(
     const char *title_id, char app0_path[MAX_PATH],
     pkg_backport_namespace_id_t *namespace_id) {
   app0_path[0] = '\0';
   memset(namespace_id, 0, sizeof(*namespace_id));
+  pkg_backport_namespace_id_t known[PKG_BACKPORT_MAX_SESSIONS];
+  size_t known_count = snapshot_known_namespaces(title_id, known);
   DIR *dir = opendir("/mnt/sandbox");
   if (!dir)
     return false;
 
   size_t title_length = strlen(title_id);
   bool found = false;
+  bool found_known = false;
   int scan_errno = 0;
   for (;;) {
     errno = 0;
@@ -203,14 +236,24 @@ static bool resolve_pkg_app0_path(
         strcmp(fs.f_mntonname, candidate) != 0) {
       continue;
     }
+    pkg_backport_namespace_id_t candidate_id = {.device = st.st_dev};
+    memcpy(&candidate_id.fsid, &fs.f_fsid, sizeof(candidate_id.fsid));
+    bool candidate_known = namespace_is_known(&candidate_id, known, known_count);
     if (found) {
-      scan_errno = EBUSY;
-      break;
+      // An old sandbox of this title can linger while ShellCore prepares the
+      // next one. Prefer the namespace no session has seen; if both are new
+      // (or both old) the choice is ambiguous and the launch is refused.
+      if (found_known == candidate_known) {
+        scan_errno = EBUSY;
+        break;
+      }
+      if (candidate_known)
+        continue;
     }
     found = true;
+    found_known = candidate_known;
     (void)strlcpy(app0_path, candidate, MAX_PATH);
-    namespace_id->device = st.st_dev;
-    memcpy(&namespace_id->fsid, &fs.f_fsid, sizeof(namespace_id->fsid));
+    *namespace_id = candidate_id;
   }
   if (closedir(dir) != 0 && scan_errno == 0)
     scan_errno = errno;
@@ -236,12 +279,6 @@ static pkg_backport_session_t *find_free_session_locked(void) {
   return NULL;
 }
 
-static bool namespace_id_equal(const pkg_backport_namespace_id_t *left,
-                               const pkg_backport_namespace_id_t *right) {
-  return left->device == right->device &&
-         memcmp(&left->fsid, &right->fsid, sizeof(left->fsid)) == 0;
-}
-
 static pkg_backport_session_t *prepare_session_locked(
     const char *title_id, const char *source, const char *destination,
     const pkg_backport_namespace_id_t *namespace_id, bool *already_ready) {
@@ -265,13 +302,23 @@ static pkg_backport_session_t *prepare_session_locked(
   }
 
   if (session) {
-    if (session->ready && strcmp(session->root_source, source) == 0 &&
-        strcmp(session->root_destination, destination) == 0) {
+    if (session->ready && strcmp(session->root_source, source) == 0) {
+      // The namespace is being reused for a new launch. Detach the redirects
+      // from the previous PID: its exit is often finalized only after this
+      // launch was prepared, and must not delete what the new game needs.
+      session->pid = 0;
+      session->cleanup_next_us = 0;
+      session->cleanup_deadline_us = 0;
       *already_ready = true;
       return session;
     }
-    errno = EBUSY;
-    return NULL;
+    // A stale, partly cleaned or retargeted session for this namespace:
+    // clear it now so the relaunch starts from a complete redirect set.
+    if (!cleanup_session_locked(session, "relaunch")) {
+      if (errno == 0)
+        errno = EBUSY;
+      return NULL;
+    }
   }
 
   session = find_free_session_locked();
