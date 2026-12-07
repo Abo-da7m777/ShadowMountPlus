@@ -28,5 +28,8 @@ bool usb_storage_root_mounted(const char *path);
 bool build_backports_root_path(const char *scan_path, char out[MAX_PATH]);
 // Match a single backport directory name beginning with the full title ID.
 bool backport_name_matches_title(const char *title_id, const char *name);
+// True for a folder directly inside a "backports" directory. Such a folder is
+// a backport, never a game source.
+bool is_backport_folder_path(const char *path);
 
 #endif

@@ -189,7 +189,19 @@ bool read_mount_link(const char *title_id, char *out, size_t out_size) {
 
   title_link_paths_t paths;
   build_title_link_paths(title_id, &paths);
-  return read_mount_link_file(paths.mount_link, out, out_size);
+  if (!read_mount_link_file(paths.mount_link, out, out_size))
+    return false;
+  // A link to a backport folder (left by older versions) would mount the
+  // backport alone as /app0 and hide the installed game. Drop it so the title
+  // launches from its installed package with the backport applied on top.
+  if (is_backport_folder_path(out)) {
+    if (unlink(paths.mount_link) == 0)
+      log_debug("  [LINK] removed mount link to a backport folder: %s -> %s",
+                paths.mount_link, out);
+    out[0] = '\0';
+    return false;
+  }
+  return true;
 }
 
 static bool write_link_lines_atomic(const char *path,

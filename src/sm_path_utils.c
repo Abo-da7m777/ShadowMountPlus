@@ -91,6 +91,15 @@ bool build_backports_root_path(const char *scan_path, char out[MAX_PATH]) {
   return written >= 0 && (size_t)written < MAX_PATH;
 }
 
+bool is_backport_folder_path(const char *path) {
+  const char *name = path ? strrchr(path, '/') : NULL;
+  size_t dir_length = strlen(DEFAULT_BACKPORTS_DIR_NAME);
+  return name && name[1] != '\0' &&
+         (size_t)(name - path) > dir_length &&
+         name[-(ptrdiff_t)dir_length - 1] == '/' &&
+         strncmp(name - dir_length, DEFAULT_BACKPORTS_DIR_NAME, dir_length) == 0;
+}
+
 bool backport_name_matches_title(const char *title_id, const char *name) {
   return title_id && title_id[0] != '\0' && name &&
          strncmp(name, title_id, strlen(title_id)) == 0 &&

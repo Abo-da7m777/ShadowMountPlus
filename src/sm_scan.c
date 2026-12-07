@@ -969,11 +969,7 @@ static bool collect_manual_path_visit(const char *manual_path, void *ctx_ptr) {
   ctx->path_count++;
   // A folder directly inside a "backports" directory is a backport, never a
   // game: mounting it as /app0 hides the real game data and crashes at start.
-  const char *name = strrchr(manual_path, '/');
-  size_t dir_length = strlen(DEFAULT_BACKPORTS_DIR_NAME);
-  if (name && (size_t)(name - manual_path) > dir_length &&
-      name[-(ptrdiff_t)dir_length - 1] == '/' &&
-      strncmp(name - dir_length, DEFAULT_BACKPORTS_DIR_NAME, dir_length) == 0) {
+  if (is_backport_folder_path(manual_path)) {
     static char last_logged[MAX_PATH];
     if (strcmp(last_logged, manual_path) != 0) {
       (void)strlcpy(last_logged, manual_path, sizeof(last_logged));
