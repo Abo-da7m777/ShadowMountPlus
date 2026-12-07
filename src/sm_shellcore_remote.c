@@ -192,6 +192,48 @@ bool sm_shellcore_remote_profile_available(void) {
   return resolve_shellcore_profile() != NULL;
 }
 
+// The launchApp hook site must hold the original function prologue
+// (push rbp; mov rbp, rsp) or a bridge jump left by an earlier run.
+static bool launch_site_matches(pid_t pid, uintptr_t image_base,
+                                const sm_shellcore_firmware_offsets_t *profile) {
+  uintptr_t offset = profile->targets[SM_SHELLCORE_TARGET_LAUNCH_APP].offset;
+  uint8_t bytes[4];
+  if (offset > UINTPTR_MAX - image_base ||
+      !sm_remote_process_read(pid, image_base + offset, bytes, sizeof(bytes)))
+    return false;
+  bool prologue = bytes[0] == 0x55 && bytes[1] == 0x48 && bytes[2] == 0x89 &&
+                  bytes[3] == 0xe5;
+  bool bridge_jump = bytes[0] == 0x48 && bytes[1] == 0xb8;
+  return prologue || bridge_jump;
+}
+
+// Kit detection can disagree with the ShellCore actually running, e.g. a
+// retail console spoofed as TestKit for fPKGs. When the detected kit's profile
+// does not fit, use another profile of the same firmware that does.
+static const sm_shellcore_firmware_offsets_t *
+select_matching_profile(pid_t pid, uintptr_t image_base,
+                        const sm_shellcore_firmware_offsets_t *detected) {
+  if (launch_site_matches(pid, image_base, detected))
+    return detected;
+  static const sm_shellcore_kit_t kits[] = {
+      SM_SHELLCORE_KIT_RETAIL, SM_SHELLCORE_KIT_DEVKIT,
+      SM_SHELLCORE_KIT_TESTKIT};
+  uint32_t raw_firmware = kernel_get_fw_version();
+  for (size_t i = 0; i < sizeof(kits) / sizeof(kits[0]); ++i) {
+    if (kits[i] == detected->kit)
+      continue;
+    const sm_shellcore_firmware_offsets_t *candidate =
+        sm_shellcore_offsets_for_firmware(raw_firmware, kits[i]);
+    if (candidate && launch_site_matches(pid, image_base, candidate)) {
+      log_debug("  [SHELLCORE] %s profile does not match the running "
+                "ShellCore; using %s",
+                detected->name, candidate->name);
+      return candidate;
+    }
+  }
+  return detected;
+}
+
 bool sm_shellcore_remote_resolve(pid_t pid, sm_shellcore_remote_t *remote_out) {
   if (pid <= 0 || !remote_out)
     return false;
@@ -207,6 +249,7 @@ bool sm_shellcore_remote_resolve(pid_t pid, sm_shellcore_remote_t *remote_out) {
               (long)pid);
     return false;
   }
+  firmware = select_matching_profile(pid, image_base, firmware);
 
   for (int target = 0; target < SM_SHELLCORE_TARGET_COUNT; ++target) {
     if (firmware->targets[target].offset > UINTPTR_MAX - image_base) {
