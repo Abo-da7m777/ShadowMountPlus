@@ -315,6 +315,24 @@ static bool remote_call_matches(pid_t pid, uintptr_t source,
  * ShellCore alive. Recover only a bridge with this exact code signature and
  * valid embedded trampolines; unknown hooks remain untouched.
  */
+// Diagnostic for "existing hook is not a recoverable bridge": shows whether the
+// site holds another payload's patch or the profile offset is wrong.
+static void log_unrecognized_hook_site(sm_shellcore_target_t target,
+                                       uintptr_t image_base,
+                                       uintptr_t target_address,
+                                       const uint8_t *bytes, size_t size) {
+  char hex[MAX_HOOK_PROLOGUE_SIZE * 3 + 1];
+  size_t used = 0;
+  for (size_t i = 0; i < size && used + 4 <= sizeof(hex); ++i)
+    used += (size_t)snprintf(hex + used, sizeof(hex) - used, "%02x ",
+                             bytes[i]);
+  hex[used ? used - 1 : 0] = '\0';
+  log_debug("  [SHELLCORE] unrecognized hook site: target=%s offset=0x%lx "
+            "bytes=[%s]",
+            sm_shellcore_target_name(target),
+            (unsigned long)(target_address - image_base), hex);
+}
+
 static bool recover_stale_bridge(
     pid_t pid, const sm_shellcore_remote_t *remote,
     const shellcore_hook_record_t hooks[SHELLCORE_MAX_HOOK_COUNT],
@@ -346,12 +364,17 @@ static bool recover_stale_bridge(
           remote->image_base + remote->offsets->sandbox_call_target_offset;
       if (patch_size != SM_SHELLCORE_BRIDGE_RELATIVE_JUMP_SIZE ||
           !parse_relative_call(patch, target_address, &destination)) {
+        log_unrecognized_hook_site(target, remote->image_base, target_address,
+                                   patch, patch_size);
         return false;
       }
       if (destination == original_target)
         continue;
-      if (destination != bridge_address + hook_offset)
+      if (destination != bridge_address + hook_offset) {
+        log_unrecognized_hook_site(target, remote->image_base, target_address,
+                                   patch, patch_size);
         return false;
+      }
       stale[i] = true;
       ++stale_count;
       continue;
@@ -366,6 +389,8 @@ static bool recover_stale_bridge(
     uintptr_t destination = 0;
     if (!parse_absolute_jump(patch, patch_size, &destination) ||
         destination != bridge_address + hook_offset) {
+      log_unrecognized_hook_site(target, remote->image_base, target_address,
+                                 patch, patch_size);
       return false;
     }
     stale[i] = true;
