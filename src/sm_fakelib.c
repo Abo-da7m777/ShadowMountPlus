@@ -2269,7 +2269,8 @@ static bool mount_fakelib_for_game_locked(pid_t pid, const char *title_id,
       return false;
     }
   }
-  if (has_base && !cache_resolved) {
+  if (has_base && !cache_resolved &&
+      strcmp(base_source_path, game_source_path) != 0) {
     log_debug("  [FAKELIB] merged cache unavailable for %s; the game's own "
               "fakelib (%s) is not used, only the backport's",
               title_id, base_source_path);
